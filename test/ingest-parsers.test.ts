@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   deriveArtist,
   extractAllAccessEventLinks,
+  allAccessAnuncioSinFecha,
   parseAllAccessEventPage,
   normalizeDate,
   parseAllEventsListing,
@@ -176,6 +177,22 @@ describe("parseAllAccessEventPage", () => {
         "https://www.allaccess.com.ar/event/lollapalooza-2027",
       ),
     ).toBeNull();
+  });
+});
+
+// Distinguir el anuncio sin fecha de la ficha ilegible es lo que decide si el
+// aviso de fuente caída sale o no, así que vale un test propio.
+describe("allAccessAnuncioSinFecha", () => {
+  it("reconoce el show anunciado al que todavía no le pusieron fecha", () => {
+    expect(allAccessAnuncioSinFecha(fixture("allaccess-evento-sin-fecha.html"))).toBe(true);
+  });
+
+  it("no marca la ficha que sí tiene fecha", () => {
+    expect(allAccessAnuncioSinFecha(fixture("allaccess-evento.html"))).toBe(false);
+  });
+
+  it("no marca algo que no es una ficha de evento", () => {
+    expect(allAccessAnuncioSinFecha(fixture("allaccess-home.html"))).toBe(false);
   });
 });
 

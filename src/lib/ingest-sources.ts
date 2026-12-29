@@ -226,6 +226,15 @@ export type ReporteDeFuente = {
   scraped: number;
   /** Cuántas fichas abrió la corrida. */
   intentadas?: number;
+  /**
+   * Cuántas de esas fichas se descartaron a propósito: de otra provincia, no
+   * musicales, o anuncios a los que todavía no les pusieron fecha.
+   *
+   * Se descuentan antes de decidir si la fuente está rota. Sin esto, una
+   * corrida cuyos únicos links nuevos eran descartes legítimos se ve igual que
+   * un parser que dejó de funcionar: las dos terminan en `scraped: 0`.
+   */
+  descartadasAdrede?: number;
   error?: string;
 };
 
@@ -240,10 +249,11 @@ export type MotivoDeCaida = "error" | "listadoVacio" | "fichasIlegibles";
  * - `listadoVacio`: el listado respondió pero el parser no sacó ni un ítem. Se
  *   mira `found` y no `scraped` porque `scraped` baja a cero solo los días
  *   tranquilos —no había nada nuevo que guardar— y `found` no.
- * - `fichasIlegibles`: abrimos fichas y no pudimos parsear ninguna. Es el que
- *   faltaba. tuentrada murió por acá: su listado seguía devolviendo 36 links,
- *   así que `found` nunca fue cero y la alerta nunca se disparó, pero el
- *   rediseño del sitio hacía que las 36 fichas devolvieran null.
+ * - `fichasIlegibles`: abrimos fichas que no descartamos nosotros y ninguna dio
+ *   un evento. Es el que faltaba. tuentrada murió por acá: su listado seguía
+ *   devolviendo 36 links, así que `found` nunca fue cero y la alerta nunca se
+ *   disparó, pero el rediseño del sitio hacía que las 36 fichas devolvieran
+ *   null.
  *
  * `fichasIlegibles` pide `intentadas > 0` a propósito: una corrida que no abrió
  * ninguna ficha porque ya conocía todos los links también termina con
@@ -252,6 +262,9 @@ export type MotivoDeCaida = "error" | "listadoVacio" | "fichasIlegibles";
 export function motivoDeCaida(r: ReporteDeFuente): MotivoDeCaida | null {
   if (r.error) return "error";
   if (r.found === 0) return "listadoVacio";
-  if ((r.intentadas ?? 0) > 0 && r.scraped === 0) return "fichasIlegibles";
+  // Lo que abrimos esperando un evento y no nos dio ninguno. Los descartes
+  // deliberados no cuentan: ésos salieron bien, decidimos nosotros tirarlos.
+  const ilegibles = (r.intentadas ?? 0) - (r.descartadasAdrede ?? 0);
+  if (ilegibles > 0 && r.scraped === 0) return "fichasIlegibles";
   return null;
 }

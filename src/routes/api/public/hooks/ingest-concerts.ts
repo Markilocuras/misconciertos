@@ -36,6 +36,7 @@ import {
   pareceDudoso,
   esSlugBloqueado,
   extractAllAccessEventLinks,
+  allAccessAnuncioSinFecha,
   parseAllAccessEventPage,
   parseDalePlayLive,
   parseTuEntradaEventLinks,
@@ -202,6 +203,10 @@ type SourceReport = {
   // se disparó, pero el rediseño del sitio hacía que las 36 fichas parsearan
   // null. Resultado: 76 días sin escribir una fila y sin un solo aviso.
   intentadas?: number;
+  // Cuántas de esas fichas se descartaron a propósito (otra provincia, no
+  // musical, anuncio sin fecha). Se descuentan de `intentadas` para decidir si
+  // la fuente está rota: ver motivoDeCaida en @/lib/ingest-sources.
+  descartadasAdrede?: number;
   error?: string;
   parsedSample?: ScrapedEvent[];
 };
@@ -727,7 +732,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
           skipped = 0,
           found?: number,
           fueraDeZona = 0,
-          intentadas?: number,
+          fichas?: { intentadas: number; descartadasAdrede?: number },
         ) {
           // Clasificamos los descartes antes de deduplicar, para poder decir
           // qué se cayó y por qué. Los venues desconocidos además van al log
@@ -803,7 +808,14 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
             ...(skipped ? { skipped } : {}),
             ...(fueraDeZona ? { fueraDeZona } : {}),
             ...(dudosos ? { dudosos } : {}),
-            ...(intentadas !== undefined ? { intentadas } : {}),
+            ...(fichas
+              ? {
+                  intentadas: fichas.intentadas,
+                  ...(fichas.descartadasAdrede
+                    ? { descartadasAdrede: fichas.descartadasAdrede }
+                    : {}),
+                }
+              : {}),
             ...(Object.values(discardedBy).some((n) => n > 0) ? { discardedBy } : {}),
             ...(unknownVenues.size > 0 ? { unknownVenues: [...unknownVenues].sort() } : {}),
           };
@@ -824,11 +836,19 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
             // que es la lista de lo que hay que cargar a mano: cuatro entradas
             // por corrida de lugares que nunca íbamos a querer cargar.
             let fueraDeZona = 0;
+            // Los shows anunciados sin fecha son normales acá, y hay que
+            // contarlos aparte: si los únicos links nuevos de la corrida son
+            // de ésos, la fuente no está rota aunque no traiga un solo evento.
+            let sinFecha = 0;
             const events = await enTandas(
               toFetch,
               async (link) => {
-                const ev = parseAllAccessEventPage(await fetchHtml(link), link);
-                if (!ev) return null;
+                const html = await fetchHtml(link);
+                const ev = parseAllAccessEventPage(html, link);
+                if (!ev) {
+                  if (allAccessAnuncioSinFecha(html)) sinFecha += 1;
+                  return null;
+                }
                 if (esDeOtraProvincia(ev.locality)) {
                   fueraDeZona += 1;
                   return null;
@@ -862,7 +882,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
                 skipped + fueraDeZona,
                 links.length,
                 fueraDeZona,
-                toFetch.length,
+                { intentadas: toFetch.length, descartadasAdrede: fueraDeZona + sinFecha },
               );
             }
           } catch (err) {
@@ -1042,7 +1062,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
                 skipped + (events.length - kept.length),
                 listItems.length,
                 0,
-                toFetch.length,
+                { intentadas: toFetch.length },
               );
             }
           } catch (err) {
@@ -1115,15 +1135,10 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
               };
             } else {
               const rows = events.map((ev) => toRow("livepass", `${ev.buy_url}#${ev.date}`, ev));
-              await upsert(
-                "livepass",
-                rows,
-                events.length,
-                skipped,
-                links.length,
-                fueraDeZona,
-                toFetch.length,
-              );
+              await upsert("livepass", rows, events.length, skipped, links.length, fueraDeZona, {
+                intentadas: toFetch.length,
+                descartadasAdrede: fueraDeZona + noMusicales,
+              });
             }
           } catch (err) {
             console.error("[ingest-concerts] livepass failed", err);
@@ -1222,15 +1237,10 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
               for (const ev of events) {
                 if (ev.buy_url) buyUrlsElsewhere.add(ev.buy_url);
               }
-              await upsert(
-                "tuentrada",
-                rows,
-                events.length,
-                skipped,
-                links.length,
-                fueraDeZona,
-                toFetch.length,
-              );
+              await upsert("tuentrada", rows, events.length, skipped, links.length, fueraDeZona, {
+                intentadas: toFetch.length,
+                descartadasAdrede: fueraDeZona + noMusicales,
+              });
             }
           } catch (err) {
             console.error("[ingest-concerts] tuentrada failed", err);

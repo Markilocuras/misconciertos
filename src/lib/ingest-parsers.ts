@@ -275,6 +275,27 @@ function extractOgImage(html: string): string | null {
   return m ? safeHttpUrl(m[1]) : null;
 }
 
+/**
+ * Si la ficha es un show anunciado al que todavía no le pusieron fecha.
+ *
+ * All Access publica el evento en el JSON-LD apenas lo anuncia y le agrega el
+ * `startDate` cuando confirma: hoy están así Slipknot, Karol G y Fito Páez en
+ * Rosario. `parseAllAccessEventPage` devuelve null en ese caso, igual que
+ * cuando la página no se puede leer, y las dos cosas no son lo mismo: ésta es
+ * normal y la otra es la fuente rota.
+ *
+ * La diferencia importa para el aviso de fuente caída. Sin distinguirlas, una
+ * corrida en la que los únicos links nuevos eran anuncios sin fecha —que es lo
+ * que pasó el 29/12/2026, 5 de 5— se ve igual que un parser que dejó de
+ * entender el HTML, y manda un mail que no corresponde.
+ */
+export function allAccessAnuncioSinFecha(html: string): boolean {
+  const items = extractJsonLdBlocks(html) as JsonLdEvent[];
+  const ev = items.find((i) => i && /event/i.test(String(i["@type"] ?? "")));
+  if (!ev?.name) return false;
+  return !ev.startDate;
+}
+
 export function parseAllAccessEventPage(html: string, pageUrl: string): ScrapedEvent | null {
   const items = extractJsonLdBlocks(html) as JsonLdEvent[];
   const ev = items.find((i) => i && /event/i.test(String(i["@type"] ?? "")));

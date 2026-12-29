@@ -228,4 +228,27 @@ describe("motivoDeCaida", () => {
   it("no avisa cuando la fuente trajo eventos", () => {
     expect(motivoDeCaida({ found: 36, scraped: 14, intentadas: 14 })).toBeNull();
   });
+
+  // El caso que trajo la corrida real del 29/12/2026 contra producción, y que
+  // la primera versión de esta regla marcaba como caída sin serlo: los 5 links
+  // nuevos de All Access eran 2 shows de otra provincia y 3 anuncios a los que
+  // todavía no les pusieron fecha. Cinco descartes legítimos, cero eventos, y
+  // la fuente perfectamente sana.
+  it("no avisa cuando todo lo que abrió se descartó a propósito", () => {
+    expect(
+      motivoDeCaida({ found: 20, scraped: 0, intentadas: 5, descartadasAdrede: 5 }),
+    ).toBeNull();
+  });
+
+  it("avisa si aunque sea una de las que abrió no se explica por un descarte", () => {
+    expect(motivoDeCaida({ found: 20, scraped: 0, intentadas: 5, descartadasAdrede: 4 })).toBe(
+      "fichasIlegibles",
+    );
+  });
+
+  it("los descartes deliberados no tapan una fuente que sí trajo algo", () => {
+    expect(
+      motivoDeCaida({ found: 20, scraped: 3, intentadas: 8, descartadasAdrede: 5 }),
+    ).toBeNull();
+  });
 });
