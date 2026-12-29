@@ -55,6 +55,26 @@ describe("sendIngestAlert", () => {
     expect(body.text).toContain("503");
   });
 
+  // Una fuente cuyo listado anda pero cuyas fichas no parsean necesita decir
+  // eso: el mensaje genérico ("el parser no encontró ningún evento") manda a
+  // revisar el listado, que es justo la parte sana, y así se pierde el tiempo.
+  it("dice cuando el listado anda pero las fichas no parsean", async () => {
+    const fetchMock = mockFetch({});
+    await sendIngestAlert("re_test", "yo@ejemplo.com", [
+      {
+        source: "tuentrada",
+        found: 36,
+        detalle: "abrió 36 ficha(s) y no pudo parsear ninguna",
+      },
+    ]);
+    const body = JSON.parse(
+      String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body),
+    );
+    expect(body.text).toContain("abrió 36 ficha(s) y no pudo parsear ninguna");
+    expect(body.html).toContain("abrió 36 ficha(s) y no pudo parsear ninguna");
+    expect(body.text).not.toContain("el parser no encontró ningún evento");
+  });
+
   // El aviso mandaba siempre al mismo lado: "cambió el HTML, corré ?debug=1".
   // Para una fuente que cortó con error ese consejo es el peor posible, porque
   // debug saltea la escritura en la base a propósito: si la corrida se cayó

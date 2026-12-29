@@ -275,6 +275,27 @@ function extractOgImage(html: string): string | null {
   return m ? safeHttpUrl(m[1]) : null;
 }
 
+/**
+ * Si la ficha es un show anunciado al que todavía no le pusieron fecha.
+ *
+ * All Access publica el evento en el JSON-LD apenas lo anuncia y le agrega el
+ * `startDate` cuando confirma: hoy están así Slipknot, Karol G y Fito Páez en
+ * Rosario. `parseAllAccessEventPage` devuelve null en ese caso, igual que
+ * cuando la página no se puede leer, y las dos cosas no son lo mismo: ésta es
+ * normal y la otra es la fuente rota.
+ *
+ * La diferencia importa para el aviso de fuente caída. Sin distinguirlas, una
+ * corrida en la que los únicos links nuevos eran anuncios sin fecha —que es lo
+ * que pasó el 29/12/2026, 5 de 5— se ve igual que un parser que dejó de
+ * entender el HTML, y manda un mail que no corresponde.
+ */
+export function allAccessAnuncioSinFecha(html: string): boolean {
+  const items = extractJsonLdBlocks(html) as JsonLdEvent[];
+  const ev = items.find((i) => i && /event/i.test(String(i["@type"] ?? "")));
+  if (!ev?.name) return false;
+  return !ev.startDate;
+}
+
 export function parseAllAccessEventPage(html: string, pageUrl: string): ScrapedEvent | null {
   const items = extractJsonLdBlocks(html) as JsonLdEvent[];
   const ev = items.find((i) => i && /event/i.test(String(i["@type"] ?? "")));
@@ -907,10 +928,55 @@ const DIAS_SEMANA = ["domingo", "lunes", "martes", "miercoles", "jueves", "viern
  * Si no cierra con ninguno, cae al checkin: una fecha corrida un día es mucho
  * mejor que perder el show.
  */
-function fechaTuEntrada(html: string): string | null {
+/**
+ * Las funciones del show, tal como las publica el propio sitio.
+ *
+ * Tu Entrada es un Next.js con App Router: el payload que hidrata la página
+ * viaja en el HTML, dentro de los `self.__next_f.push(...)`, y ahí está el
+ * array `Sessions` con la fecha y la hora de cada función en ISO y con huso.
+ * Eso es el dato de origen —lo mismo que ve el sitio para pintar la ficha— y
+ * no depende de ninguna clase de CSS, que es exactamente lo que se rompió: el
+ * 29/12/2026 el rediseño movió el título a un `<h1>`, dejó `checkin=` vacío y
+ * convirtió `text-blue-light` en la clase de un ícono, así que las tres formas
+ * de sacar la fecha fallaron a la vez y la fuente entera devolvió null durante
+ * casi tres meses sin un solo error en el log.
+ *
+ * Las comillas vienen escapadas (`\"date\":\"...\"`), así que el separador se
+ * acepta de las dos formas. El nombre de la clave se matchea entero a
+ * propósito: `dateSaleStart` y `dateStartUnconfirmed` viven en el mismo objeto
+ * y son otra cosa.
+ */
+function tieneFunciones(html: string): boolean {
+  return sesionesTuEntrada(html).length > 0;
+}
+
+function sesionesTuEntrada(html: string): Array<{ date: string; time: string }> {
+  const vistas = new Set<string>();
+  const out: Array<{ date: string; time: string }> = [];
+  for (const m of html.matchAll(/\\?"date\\?":\\?"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/g)) {
+    const clave = `${m[1]}T${m[2]}`;
+    if (vistas.has(clave)) continue;
+    vistas.add(clave);
+    out.push({ date: m[1], time: m[2] });
+  }
+  out.sort((a, b) => `${a.date}T${a.time}`.localeCompare(`${b.date}T${b.time}`));
+  return out;
+}
+
+function fechaTuEntrada(html: string, hoy: string): string | null {
+  // Manda el payload del sitio. De varias funciones se toma la primera que no
+  // haya pasado; si ya pasaron todas se devuelve la primera igual, para que el
+  // descarte quede contado como `pastDate` y no como "la fuente no trajo nada".
+  const sesiones = sesionesTuEntrada(html);
+  if (sesiones.length > 0) {
+    return (sesiones.find((s) => s.date >= hoy) ?? sesiones[0]).date;
+  }
+
   const checkin = normalizeDate(stay22Param(html, "checkin"));
+  // Sin anclar a la clase del contenedor: el rediseño la cambió y el día de la
+  // semana que trae el texto ya es ancla suficiente.
   const visible = html.match(
-    /text-blue-light[^>]*>\s*<span>\s*([a-záéíóúñ]+)\s+(\d{1,2})\s+de\s+([a-záéíóúñ]+)/i,
+    /(lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)\s+(\d{1,2})\s+de\s+([a-záéíóúñ]+)/i,
   );
   if (!visible) return checkin;
 
@@ -928,19 +994,43 @@ function fechaTuEntrada(html: string): string | null {
   return checkin;
 }
 
-export function parseTuEntradaEventPage(html: string, pageUrl: string): ScrapedEvent | null {
-  const tituloMatch = html.match(/<h2 class="text-2xl[^"]*"[^>]*>([^<]+)</);
+export function parseTuEntradaEventPage(
+  html: string,
+  pageUrl: string,
+  hoy: string = new Date().toISOString().slice(0, 10),
+): ScrapedEvent | null {
+  // Una ficha de evento se reconoce por publicar funciones o por tener el embed
+  // de alojamiento; un listado no tiene ninguna de las dos cosas.
+  //
+  // Antes este filtro salía gratis: la home no tenía fecha y la función se caía
+  // sola en el `if (!date)`. Dejó de salir gratis cuando la fecha pasó a poder
+  // leerse del texto visible, porque la home también lista "Sábado 12 de
+  // Diciembre" y pasaba el control con el `<h1>Eventos Destacados</h1>` de
+  // título. Sin esto, el listado entero entraba a la base como si fuera un show.
+  if (!tieneFunciones(html) && !html.includes("stay22.com/embed")) return null;
+
+  // El título es el `<h1>` de la ficha, con la clase vieja como respaldo. Antes
+  // se lo buscaba sólo por su clase (`<h2 class="text-2xl">`); el rediseño del
+  // 29/12/2026 lo pasó a `<h1>` y se llevó el `text-2xl` puesto, así que el
+  // regex dejó de matchear en todas las fichas a la vez y la fuente devolvió
+  // null durante casi tres meses. El elemento es más estable que su estilo.
+  const tituloMatch =
+    html.match(/<h1[^>]*>\s*([^<]+?)\s*</) ?? html.match(/<h2 class="text-2xl[^"]*"[^>]*>([^<]+)</);
   const title = tituloMatch ? decodeHtmlEntities(tituloMatch[1]).trim() : "";
   if (!title) return null;
 
   // Sin fecha no hay evento: una página de venue llega hasta acá y se cae
   // justo en este punto, que es lo que las filtra sin tener que adivinar por
   // el slug cuál link de la home es un show y cuál no.
-  const date = fechaTuEntrada(html);
+  const date = fechaTuEntrada(html, hoy);
   if (!date) return null;
 
+  // La hora sale de la misma función que la fecha. El "Horario: 20:30" del HTML
+  // viejo ya no está en la ficha, así que queda sólo como respaldo.
   const horaMatch = html.match(/Horario:\s*(?:<!--\s*-->)?\s*(\d{1,2}:\d{2})/);
-  const time = horaMatch ? horaMatch[1].padStart(5, "0") : null;
+  const time =
+    sesionesTuEntrada(html).find((s) => s.date === date)?.time ??
+    (horaMatch ? horaMatch[1].padStart(5, "0") : null);
 
   // El venue del embed es el que usa el mapa; el del HTML es el mismo texto
   // pero puede venir cortado por el layout.

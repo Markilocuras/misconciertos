@@ -102,6 +102,59 @@ export const INTENTOS_POR_FETCH = 3;
 export const ESPERAS_REINTENTO_MS = [300, 900] as const;
 
 /**
+ * Lo que se espera cuando el que falla es el listado de una fuente.
+ *
+ * Las esperas cortas de arriba están pensadas para un 502 de un segundo, y
+ * sirven para eso. Contra un 429 no sirven para nada: un rate limit no se
+ * levanta en 1,2s, así que los tres intentos se comen el mismo 429 y encima lo
+ * golpean tres veces en un segundo, que es la forma de que te extiendan el
+ * bloqueo. Pasó con allevents el 27/12/2026: `GET .../concerts -> 429`.
+ *
+ * Son más largas y van sólo acá, en el listado, por dos razones. Una, es el
+ * fetch que decide la suerte de toda la fuente: lo que sigue sale de él. Dos,
+ * es UNO por fuente, así que ocho segundos en el peor caso entran de sobra en
+ * los 60s a los que corta el `net.http_post` del cron. Las fichas, que son
+ * decenas y que individualmente no importan, se quedan con las cortas: ahí
+ * ocho segundos por página sí harían timeout la corrida entera.
+ */
+export const ESPERAS_LISTADO_MS = [2_000, 6_000] as const;
+
+/**
+ * Techo de lo que se respeta de un `Retry-After`.
+ *
+ * Si la fuente dice cuánto esperar, le creemos: es mejor dato que cualquier
+ * backoff que inventemos. Pero no sin tope — un `Retry-After: 3600` nos
+ * dejaría colgados hasta que el cron corte y la corrida quede registrada como
+ * timeout. Más que esto, mejor perder la corrida y avisar.
+ */
+export const TOPE_RETRY_AFTER_MS = 10_000;
+
+/**
+ * Cuánto pide esperar un `Retry-After`, o null si no sirve.
+ *
+ * Acepta las dos formas del header: segundos ("120") y fecha HTTP. Descarta lo
+ * que no parsea, lo que ya pasó y lo que supera el techo.
+ */
+export function esperaDeRetryAfter(
+  valor: string | null | undefined,
+  ahora = Date.now(),
+): number | null {
+  if (!valor) return null;
+  const crudo = valor.trim();
+  if (!crudo) return null;
+
+  const segundos = Number(crudo);
+  const ms = Number.isFinite(segundos)
+    ? segundos * 1000
+    : Number.isNaN(Date.parse(crudo))
+      ? NaN
+      : Date.parse(crudo) - ahora;
+
+  if (!Number.isFinite(ms) || ms <= 0 || ms > TOPE_RETRY_AFTER_MS) return null;
+  return ms;
+}
+
+/**
  * Si vale la pena volver a pedir lo mismo.
  *
  * Sólo se reintenta lo que puede cambiar solo: 5xx, el 429 de rate limit y el
@@ -208,4 +261,63 @@ export function subrequestsPush(suscripciones: number): number {
 /** Cuántas suscripciones a push entran en una invocación. */
 export function suscripcionesPushQueEntran(tope = TOPE_SUBREQUESTS): number {
   return tope - 5;
+}
+
+// ---------------------------------------------------------------------------
+// Cuándo dar una fuente por caída
+//
+// Vive acá, y no adentro del handler, por el mismo motivo que los topes: es la
+// parte que hay que poder testear. Una fuente rota que no avisa cuesta meses —
+// tuentrada estuvo 76 días sin escribir una sola fila— y el costo no fue la
+// rotura sino el silencio.
+// ---------------------------------------------------------------------------
+
+export type ReporteDeFuente = {
+  /** Ítems que el parser sacó del listado. */
+  found?: number;
+  /** Eventos que quedaron armados, después de abrir las fichas. */
+  scraped: number;
+  /** Cuántas fichas abrió la corrida. */
+  intentadas?: number;
+  /**
+   * Cuántas de esas fichas se descartaron a propósito: de otra provincia, no
+   * musicales, o anuncios a los que todavía no les pusieron fecha.
+   *
+   * Se descuentan antes de decidir si la fuente está rota. Sin esto, una
+   * corrida cuyos únicos links nuevos eran descartes legítimos se ve igual que
+   * un parser que dejó de funcionar: las dos terminan en `scraped: 0`.
+   */
+  descartadasAdrede?: number;
+  error?: string;
+};
+
+export type MotivoDeCaida = "error" | "listadoVacio" | "fichasIlegibles";
+
+/**
+ * Por qué una fuente cuenta como caída, o null si vino bien.
+ *
+ * Los tres motivos son distintos y los tres hacen falta:
+ *
+ * - `error`: no respondió, o el upsert se cayó.
+ * - `listadoVacio`: el listado respondió pero el parser no sacó ni un ítem. Se
+ *   mira `found` y no `scraped` porque `scraped` baja a cero solo los días
+ *   tranquilos —no había nada nuevo que guardar— y `found` no.
+ * - `fichasIlegibles`: abrimos fichas que no descartamos nosotros y ninguna dio
+ *   un evento. Es el que faltaba. tuentrada murió por acá: su listado seguía
+ *   devolviendo 36 links, así que `found` nunca fue cero y la alerta nunca se
+ *   disparó, pero el rediseño del sitio hacía que las 36 fichas devolvieran
+ *   null.
+ *
+ * `fichasIlegibles` pide `intentadas > 0` a propósito: una corrida que no abrió
+ * ninguna ficha porque ya conocía todos los links también termina con
+ * `scraped: 0`, y eso es lo normal, no una falla.
+ */
+export function motivoDeCaida(r: ReporteDeFuente): MotivoDeCaida | null {
+  if (r.error) return "error";
+  if (r.found === 0) return "listadoVacio";
+  // Lo que abrimos esperando un evento y no nos dio ninguno. Los descartes
+  // deliberados no cuentan: ésos salieron bien, decidimos nosotros tirarlos.
+  const ilegibles = (r.intentadas ?? 0) - (r.descartadasAdrede ?? 0);
+  if (ilegibles > 0 && r.scraped === 0) return "fichasIlegibles";
+  return null;
 }

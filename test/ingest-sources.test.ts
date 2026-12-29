@@ -11,6 +11,10 @@ import {
   subrequestsPeorCaso,
   subrequestsPush,
   suscripcionesPushQueEntran,
+  motivoDeCaida,
+  ESPERAS_LISTADO_MS,
+  TOPE_RETRY_AFTER_MS,
+  esperaDeRetryAfter,
 } from "@/lib/ingest-sources";
 
 describe("selectSources", () => {
@@ -178,5 +182,130 @@ describe("que se reintenta", () => {
     for (let i = 1; i < ESPERAS_REINTENTO_MS.length; i++) {
       expect(ESPERAS_REINTENTO_MS[i]).toBeGreaterThan(ESPERAS_REINTENTO_MS[i - 1]);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Dar una fuente por caída
+//
+// El caso que importa es `fichasIlegibles`: es el que no existía, y el que dejó
+// a tuentrada muerta y callada 76 días. El resto de los tests están para que
+// nadie lo arregle de la manera fácil —alertar siempre que `scraped` sea cero—,
+// que convertiría cada día tranquilo en un mail de falsa alarma.
+// ---------------------------------------------------------------------------
+describe("motivoDeCaida", () => {
+  it("avisa cuando la fuente cortó con error", () => {
+    expect(motivoDeCaida({ scraped: 0, error: "GET ... -> 503" })).toBe("error");
+  });
+
+  it("el error manda, aunque los contadores se vean bien", () => {
+    expect(motivoDeCaida({ found: 36, scraped: 12, error: "upsert falló" })).toBe("error");
+  });
+
+  it("avisa cuando el listado no devolvió un solo ítem", () => {
+    expect(motivoDeCaida({ found: 0, scraped: 0 })).toBe("listadoVacio");
+  });
+
+  it("avisa cuando abrió fichas y no pudo parsear ninguna", () => {
+    // tuentrada, tal como estuvo desde el rediseño: el listado seguía sano y
+    // las 36 fichas devolvían null.
+    expect(motivoDeCaida({ found: 36, scraped: 0, intentadas: 36 })).toBe("fichasIlegibles");
+  });
+
+  it("alcanza con una sola ficha ilegible si fue la única que abrió", () => {
+    expect(motivoDeCaida({ found: 20, scraped: 0, intentadas: 1 })).toBe("fichasIlegibles");
+  });
+
+  it("no avisa un día tranquilo: el listado trae links pero ya se conocían todos", () => {
+    // Éste es el caso que hay que NO confundir con el anterior. No abrió
+    // ninguna ficha, así que no hay evidencia de nada roto.
+    expect(motivoDeCaida({ found: 36, scraped: 0, intentadas: 0 })).toBeNull();
+  });
+
+  it("tampoco avisa si la fuente no informa cuántas fichas abrió", () => {
+    // daleplay y allevents sacan todo del listado y no abren fichas: nunca
+    // mandan `intentadas`, y un `scraped: 0` suyo no significa rotura.
+    expect(motivoDeCaida({ found: 35, scraped: 0 })).toBeNull();
+  });
+
+  it("no avisa cuando la fuente trajo eventos", () => {
+    expect(motivoDeCaida({ found: 36, scraped: 14, intentadas: 14 })).toBeNull();
+  });
+
+  // El caso que trajo la corrida real del 29/12/2026 contra producción, y que
+  // la primera versión de esta regla marcaba como caída sin serlo: los 5 links
+  // nuevos de All Access eran 2 shows de otra provincia y 3 anuncios a los que
+  // todavía no les pusieron fecha. Cinco descartes legítimos, cero eventos, y
+  // la fuente perfectamente sana.
+  it("no avisa cuando todo lo que abrió se descartó a propósito", () => {
+    expect(
+      motivoDeCaida({ found: 20, scraped: 0, intentadas: 5, descartadasAdrede: 5 }),
+    ).toBeNull();
+  });
+
+  it("avisa si aunque sea una de las que abrió no se explica por un descarte", () => {
+    expect(motivoDeCaida({ found: 20, scraped: 0, intentadas: 5, descartadasAdrede: 4 })).toBe(
+      "fichasIlegibles",
+    );
+  });
+
+  it("los descartes deliberados no tapan una fuente que sí trajo algo", () => {
+    expect(
+      motivoDeCaida({ found: 20, scraped: 3, intentadas: 8, descartadasAdrede: 5 }),
+    ).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Esperas del listado y Retry-After
+//
+// El 27/12/2026 allevents contestó `GET .../concerts -> 429` y la fuente se
+// cayó igual, con reintentos y todo: las esperas de 300 y 900 ms no levantan un
+// rate limit, sólo lo golpean tres veces en un segundo.
+// ---------------------------------------------------------------------------
+describe("ESPERAS_LISTADO_MS", () => {
+  it("tiene una espera menos que los intentos, igual que la tabla corta", () => {
+    expect(ESPERAS_LISTADO_MS).toHaveLength(INTENTOS_POR_FETCH - 1);
+  });
+
+  it("espera de verdad: contra un rate limit, mucho más que la tabla corta", () => {
+    const listado = ESPERAS_LISTADO_MS.reduce((a, b) => a + b, 0);
+    const corta = ESPERAS_REINTENTO_MS.reduce((a, b) => a + b, 0);
+    expect(listado).toBeGreaterThan(corta * 5);
+  });
+
+  it("el peor caso de un listado entra holgado en los 60s del cron", () => {
+    expect(ESPERAS_LISTADO_MS.reduce((a, b) => a + b, 0)).toBeLessThan(30_000);
+  });
+});
+
+describe("esperaDeRetryAfter", () => {
+  const AHORA = Date.parse("2026-12-27T03:00:00Z");
+
+  it("entiende los segundos", () => {
+    expect(esperaDeRetryAfter("5", AHORA)).toBe(5_000);
+  });
+
+  it("entiende la fecha HTTP", () => {
+    expect(esperaDeRetryAfter("Sun, 27 Dec 2026 03:00:06 GMT", AHORA)).toBe(6_000);
+  });
+
+  it("descarta lo que supera el techo, para no colgarse hasta que corte el cron", () => {
+    expect(esperaDeRetryAfter("3600", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter(String(TOPE_RETRY_AFTER_MS / 1000 + 1), AHORA)).toBeNull();
+  });
+
+  it("acepta justo el techo", () => {
+    expect(esperaDeRetryAfter(String(TOPE_RETRY_AFTER_MS / 1000), AHORA)).toBe(TOPE_RETRY_AFTER_MS);
+  });
+
+  it("descarta lo que ya pasó, lo vacío y lo que no parsea", () => {
+    expect(esperaDeRetryAfter("Sun, 27 Dec 2026 02:59:00 GMT", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter("0", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter("", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter("   ", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter("pronto", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter(null, AHORA)).toBeNull();
+    expect(esperaDeRetryAfter(undefined, AHORA)).toBeNull();
   });
 });

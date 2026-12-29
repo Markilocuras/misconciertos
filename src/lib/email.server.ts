@@ -182,6 +182,15 @@ export type FuenteCaida = {
   /** Ítems que el parser sacó del listado. Cero es la señal de que se rompió. */
   found: number;
   error?: string;
+  /**
+   * Por qué se la dio por caída, cuando no fue ni un error ni un listado vacío.
+   *
+   * Hoy lo usa un solo caso, el que más caro salió: el listado trae links pero
+   * ninguna ficha parsea. Sin esta línea el mail diría "el parser no encontró
+   * ningún evento" y mandaría a mirar el listado, que es justo la parte que
+   * está sana.
+   */
+  detalle?: string;
 };
 
 export type AlertResult = { sent: boolean; error?: string };
@@ -191,7 +200,9 @@ function alertaHtml(fuentes: FuenteCaida[]): string {
     .map((f) => {
       const motivo = f.error
         ? `falló con: ${escapeHtml(f.error)}`
-        : "respondió bien pero el parser no encontró ningún evento";
+        : f.detalle
+          ? escapeHtml(f.detalle)
+          : "respondió bien pero el parser no encontró ningún evento";
       return `<li style="margin-bottom:10px"><strong>${escapeHtml(f.source)}</strong> — ${motivo}</li>`;
     })
     .join("");
@@ -234,7 +245,11 @@ function alertaTexto(fuentes: FuenteCaida[]): string {
   const filas = fuentes
     .map(
       (f) =>
-        `- ${f.source}: ${f.error ? `falló con: ${f.error}` : "respondió bien pero el parser no encontró ningún evento"}`,
+        `- ${f.source}: ${
+          f.error
+            ? `falló con: ${f.error}`
+            : (f.detalle ?? "respondió bien pero el parser no encontró ningún evento")
+        }`,
     )
     .join("\n");
   const hayVacias = fuentes.some((f) => !f.error);

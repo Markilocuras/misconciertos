@@ -135,3 +135,74 @@ describe("fetchConReintentos", () => {
     expect(esperas).toBe(1);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Retry-After
+//
+// Cuando la fuente dice cuánto esperar, ese dato es mejor que cualquier backoff
+// que inventemos; el caso que lo motivó es el 429 de allevents del 27/12/2026.
+// Con tope, eso sí: un Retry-After de una hora nos dejaría colgados hasta que
+// el cron corte y la corrida quedaría registrada como timeout.
+// ---------------------------------------------------------------------------
+describe("fetchConReintentos y el Retry-After", () => {
+  /** Como fetchFalso, pero con headers. */
+  function conHeaders(respuestas: Array<{ status: number; retryAfter?: string }>) {
+    let i = 0;
+    const impl = (async () => {
+      const r = respuestas[i++] ?? respuestas[respuestas.length - 1];
+      return {
+        ok: r.status >= 200 && r.status < 300,
+        status: r.status,
+        headers: { get: (n: string) => (n === "retry-after" ? (r.retryAfter ?? null) : null) },
+      } as unknown as Response;
+    }) as unknown as typeof fetch;
+    return impl;
+  }
+
+  const esperasVistas = () => {
+    const vistas: number[] = [];
+    return { vistas, esperar: async (ms: number) => void vistas.push(ms) };
+  };
+
+  it("espera lo que pide la fuente en vez de la tabla", async () => {
+    const e = esperasVistas();
+    const res = await fetchConReintentos(
+      "https://x.test/",
+      {},
+      {
+        fetchImpl: conHeaders([{ status: 429, retryAfter: "3" }, { status: 200 }]),
+        esperar: e.esperar,
+        esperas: [300, 900],
+      },
+    );
+    expect(res.status).toBe(200);
+    expect(e.vistas).toEqual([3_000]);
+  });
+
+  it("cae a la tabla cuando el Retry-After no sirve o no viene", async () => {
+    const e = esperasVistas();
+    await fetchConReintentos(
+      "https://x.test/",
+      {},
+      {
+        fetchImpl: conHeaders([{ status: 429, retryAfter: "3600" }, { status: 200 }]),
+        esperar: e.esperar,
+        esperas: [2_000, 6_000],
+      },
+    );
+    expect(e.vistas).toEqual([2_000]);
+  });
+
+  it("no se cuelga con una respuesta sin headers", async () => {
+    const e = esperasVistas();
+    const impl = (async () => ({ ok: false, status: 503 }) as unknown as Response) as typeof fetch;
+    await expect(
+      fetchConReintentos(
+        "https://x.test/",
+        {},
+        { fetchImpl: impl, esperar: e.esperar, esperas: [300, 900] },
+      ),
+    ).rejects.toThrow("503");
+    expect(e.vistas).toEqual([300, 900]);
+  });
+});

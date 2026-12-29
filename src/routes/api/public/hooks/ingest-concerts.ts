@@ -24,8 +24,9 @@ import {
   type SuscripcionPush,
 } from "@/lib/push.server";
 import { VAPID_PUBLIC_KEY, VAPID_SUBJECT } from "@/lib/site";
-import { selectSources, TOPES, type IngestSource } from "@/lib/ingest-sources";
+import { motivoDeCaida, selectSources, TOPES, type IngestSource } from "@/lib/ingest-sources";
 import { fetchConReintentos } from "@/lib/fetch-con-reintentos";
+import { ESPERAS_LISTADO_MS } from "@/lib/ingest-sources";
 import {
   parseAllEventsListing,
   isBuenosAiresRegion,
@@ -36,6 +37,7 @@ import {
   pareceDudoso,
   esSlugBloqueado,
   extractAllAccessEventLinks,
+  allAccessAnuncioSinFecha,
   parseAllAccessEventPage,
   parseDalePlayLive,
   parseTuEntradaEventLinks,
@@ -87,10 +89,33 @@ async function fetchHtml(url: string): Promise<string> {
   return res.text();
 }
 
+// El listado de una fuente se reintenta con esperas largas: es un solo fetch,
+// decide la suerte de toda la fuente, y contra un 429 las esperas cortas no
+// hacen más que golpear tres veces el mismo bloqueo. Ver ESPERAS_LISTADO_MS.
+async function fetchHtmlListado(url: string): Promise<string> {
+  const res = await fetchConReintentos(
+    url,
+    { headers: BROWSER_HEADERS },
+    {
+      esperas: ESPERAS_LISTADO_MS,
+    },
+  );
+  return res.text();
+}
+
 async function fetchJson(url: string): Promise<unknown> {
   const res = await fetchConReintentos(url, {
     headers: { ...BROWSER_HEADERS, accept: "application/json" },
   });
+  return res.json();
+}
+
+async function fetchJsonListado(url: string): Promise<unknown> {
+  const res = await fetchConReintentos(
+    url,
+    { headers: { ...BROWSER_HEADERS, accept: "application/json" } },
+    { esperas: ESPERAS_LISTADO_MS },
+  );
   return res.json();
 }
 
@@ -192,6 +217,20 @@ type SourceReport = {
   // Los venues concretos que hay que agregar a VENUE_COORDS. Es la lista de
   // trabajo: cada nombre acá es un evento que se está perdiendo.
   unknownVenues?: string[];
+  // Cuántas páginas de ficha abrió la corrida. Junto con `scraped` es lo que
+  // distingue "no había nada nuevo que abrir" —normal— de "abrí fichas y no
+  // pude parsear ni una", que es una fuente rota. Sin este número las dos
+  // situaciones se ven igual desde afuera: `scraped: 0`.
+  //
+  // Es el agujero por el que tuentrada se murió callada. Su listado seguía
+  // devolviendo 36 links, así que `found` nunca bajó a cero y la alerta nunca
+  // se disparó, pero el rediseño del sitio hacía que las 36 fichas parsearan
+  // null. Resultado: 76 días sin escribir una fila y sin un solo aviso.
+  intentadas?: number;
+  // Cuántas de esas fichas se descartaron a propósito (otra provincia, no
+  // musical, anuncio sin fecha). Se descuentan de `intentadas` para decidir si
+  // la fuente está rota: ver motivoDeCaida en @/lib/ingest-sources.
+  descartadasAdrede?: number;
   error?: string;
   parsedSample?: ScrapedEvent[];
 };
@@ -717,6 +756,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
           skipped = 0,
           found?: number,
           fueraDeZona = 0,
+          fichas?: { intentadas: number; descartadasAdrede?: number },
         ) {
           // Clasificamos los descartes antes de deduplicar, para poder decir
           // qué se cayó y por qué. Los venues desconocidos además van al log
@@ -792,6 +832,14 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
             ...(skipped ? { skipped } : {}),
             ...(fueraDeZona ? { fueraDeZona } : {}),
             ...(dudosos ? { dudosos } : {}),
+            ...(fichas
+              ? {
+                  intentadas: fichas.intentadas,
+                  ...(fichas.descartadasAdrede
+                    ? { descartadasAdrede: fichas.descartadasAdrede }
+                    : {}),
+                }
+              : {}),
             ...(Object.values(discardedBy).some((n) => n > 0) ? { discardedBy } : {}),
             ...(unknownVenues.size > 0 ? { unknownVenues: [...unknownVenues].sort() } : {}),
           };
@@ -800,7 +848,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
         // --- allaccess.com.ar (fetch directo + JSON-LD por evento) -----------
         if (correr("allaccess")) {
           try {
-            const home = await fetchHtml(ALLACCESS_HOME);
+            const home = await fetchHtmlListado(ALLACCESS_HOME);
             const links = extractAllAccessEventLinks(home);
             const newLinks = links.filter((l) => !knownAllAccessUrls.has(l));
             const toFetch = newLinks.slice(0, TOPES.allaccessEventos);
@@ -812,11 +860,19 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
             // que es la lista de lo que hay que cargar a mano: cuatro entradas
             // por corrida de lugares que nunca íbamos a querer cargar.
             let fueraDeZona = 0;
+            // Los shows anunciados sin fecha son normales acá, y hay que
+            // contarlos aparte: si los únicos links nuevos de la corrida son
+            // de ésos, la fuente no está rota aunque no traiga un solo evento.
+            let sinFecha = 0;
             const events = await enTandas(
               toFetch,
               async (link) => {
-                const ev = parseAllAccessEventPage(await fetchHtml(link), link);
-                if (!ev) return null;
+                const html = await fetchHtml(link);
+                const ev = parseAllAccessEventPage(html, link);
+                if (!ev) {
+                  if (allAccessAnuncioSinFecha(html)) sinFecha += 1;
+                  return null;
+                }
                 if (esDeOtraProvincia(ev.locality)) {
                   fueraDeZona += 1;
                   return null;
@@ -850,6 +906,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
                 skipped + fueraDeZona,
                 links.length,
                 fueraDeZona,
+                { intentadas: toFetch.length, descartadasAdrede: fueraDeZona + sinFecha },
               );
             }
           } catch (err) {
@@ -866,7 +923,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
         // --- daleplay.la (fetch directo, cards HTML) --------------------------
         if (correr("daleplay")) {
           try {
-            const page = await fetchHtml(DALEPLAY_LIVE);
+            const page = await fetchHtmlListado(DALEPLAY_LIVE);
             const all = parseDalePlayLive(page);
             // Dale Play vende en todo el país y el mapa es de la provincia de
             // Buenos Aires. Antes esto se resolvía solo, y mal: los venues de
@@ -911,7 +968,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
         // --- ticketek.com.ar (API CMS JSON, solo Buenos Aires) ----------------
         if (correr("ticketek")) {
           try {
-            const listJson = await fetchJson(ticketekApiUrl("musica"));
+            const listJson = await fetchJsonListado(ticketekApiUrl("musica"));
             // El total de la lista, antes de quedarnos con Buenos Aires: es lo que
             // dice si la API sigue respondiendo lo que esperamos.
             const listItems = parseTicketekMusicList(listJson);
@@ -1028,6 +1085,8 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
                 events.length,
                 skipped + (events.length - kept.length),
                 listItems.length,
+                0,
+                { intentadas: toFetch.length },
               );
             }
           } catch (err) {
@@ -1047,7 +1106,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
             // El listado solo sirve links: el título viene truncado con puntos
             // suspensivos y no dice ni el lugar ni la provincia. Todo eso está en
             // el JSON-LD de la página de cada evento, así que hay que abrirlas.
-            const links = parseLivePassEventLinks(await fetchHtml(LIVEPASS_LISTING));
+            const links = parseLivePassEventLinks(await fetchHtmlListado(LIVEPASS_LISTING));
             const knownLivePassUrls = new Set(
               (existingRows ?? [])
                 .filter((r) => r.source === "livepass")
@@ -1100,7 +1159,10 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
               };
             } else {
               const rows = events.map((ev) => toRow("livepass", `${ev.buy_url}#${ev.date}`, ev));
-              await upsert("livepass", rows, events.length, skipped, links.length, fueraDeZona);
+              await upsert("livepass", rows, events.length, skipped, links.length, fueraDeZona, {
+                intentadas: toFetch.length,
+                descartadasAdrede: fueraDeZona + noMusicales,
+              });
             }
           } catch (err) {
             console.error("[ingest-concerts] livepass failed", err);
@@ -1120,7 +1182,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
         // que no se distinguen por el slug y se caen solas al parsear.
         if (correr("tuentrada")) {
           try {
-            const home = await fetchHtml(TUENTRADA_HOME);
+            const home = await fetchHtmlListado(TUENTRADA_HOME);
             const links = parseTuEntradaEventLinks(home);
             const conocidos = new Set(
               (existingRows ?? [])
@@ -1162,7 +1224,9 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
             const events = await enTandas(
               toFetch,
               async (link) => {
-                const ev = parseTuEntradaEventPage(await fetchHtml(link), link);
+                // `today` y no el default del parser: la corrida razona en huso
+                // de Buenos Aires y el Worker corre en UTC.
+                const ev = parseTuEntradaEventPage(await fetchHtml(link), link, today);
                 if (!ev) return null;
                 if (esDeOtraProvincia(ev.locality)) {
                   fueraDeZona += 1;
@@ -1197,7 +1261,10 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
               for (const ev of events) {
                 if (ev.buy_url) buyUrlsElsewhere.add(ev.buy_url);
               }
-              await upsert("tuentrada", rows, events.length, skipped, links.length, fueraDeZona);
+              await upsert("tuentrada", rows, events.length, skipped, links.length, fueraDeZona, {
+                intentadas: toFetch.length,
+                descartadasAdrede: fueraDeZona + noMusicales,
+              });
             }
           } catch (err) {
             console.error("[ingest-concerts] tuentrada failed", err);
@@ -1219,15 +1286,30 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
           try {
             // Los dos listados se solapan casi por completo, pero cada uno trae
             // algun evento que el otro no: se juntan y se deduplica por link.
+            //
+            // Cada uno va en su propio try. Antes compartían el del bloque, así
+            // que un 429 en el primero —que se solapa con el segundo en casi
+            // todo— tiraba la fuente entera y se perdían también los eventos
+            // del segundo, que estaba sano. Eso es exactamente lo que pasó el
+            // 27/12/2026. Sólo se da por caída si fallan los dos.
             const seen = new Set<string>();
             const events: ScrapedEvent[] = [];
+            const fallos: string[] = [];
             for (const { url: sourceUrl } of ALLEVENTS_SOURCES) {
-              const html = await fetchHtml(sourceUrl);
-              for (const ev of parseAllEventsListing(html)) {
-                if (!ev.buy_url || seen.has(ev.buy_url)) continue;
-                seen.add(ev.buy_url);
-                events.push(ev);
+              try {
+                const html = await fetchHtmlListado(sourceUrl);
+                for (const ev of parseAllEventsListing(html)) {
+                  if (!ev.buy_url || seen.has(ev.buy_url)) continue;
+                  seen.add(ev.buy_url);
+                  events.push(ev);
+                }
+              } catch (err) {
+                fallos.push(describeError(err));
+                console.error(`[ingest-concerts] allevents listado ${sourceUrl} failed`, err);
               }
+            }
+            if (fallos.length === ALLEVENTS_SOURCES.length) {
+              throw new Error(fallos.join(" | "));
             }
 
             const fresh = events.filter((ev) => {
@@ -1269,18 +1351,20 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
         // que el digest: que un problema mandando mails no voltee una corrida
         // que ya guardó los conciertos.
         //
-        // La señal es `found`, no `scraped`. Que una fuente no traiga nada nuevo
-        // es lo normal cualquier día tranquilo; que el parser no encuentre NADA
-        // en el listado, no: significa que la fuente cambió su HTML o dejó de
-        // responder lo que esperábamos.
+        // Qué cuenta como fuente caída vive en @/lib/ingest-sources, con los
+        // tres motivos y el porqué de cada uno.
         let alerta: { fuentes: string[]; sent: boolean; error?: string } | undefined;
         if (!debug) {
           const caidas: FuenteCaida[] = Object.entries(results)
-            .filter(([, r]) => r.found === 0 || r.error)
-            .map(([source, r]) => ({
+            .map(([source, r]) => ({ source, r, motivo: motivoDeCaida(r) }))
+            .filter((x) => x.motivo !== null)
+            .map(({ source, r, motivo }) => ({
               source,
               found: r.found ?? 0,
               ...(r.error ? { error: r.error } : {}),
+              ...(motivo === "fichasIlegibles"
+                ? { detalle: `abrió ${r.intentadas} ficha(s) y no pudo parsear ninguna` }
+                : {}),
             }));
 
           if (caidas.length > 0) {
