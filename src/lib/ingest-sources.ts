@@ -209,3 +209,49 @@ export function subrequestsPush(suscripciones: number): number {
 export function suscripcionesPushQueEntran(tope = TOPE_SUBREQUESTS): number {
   return tope - 5;
 }
+
+// ---------------------------------------------------------------------------
+// Cuándo dar una fuente por caída
+//
+// Vive acá, y no adentro del handler, por el mismo motivo que los topes: es la
+// parte que hay que poder testear. Una fuente rota que no avisa cuesta meses —
+// tuentrada estuvo 76 días sin escribir una sola fila— y el costo no fue la
+// rotura sino el silencio.
+// ---------------------------------------------------------------------------
+
+export type ReporteDeFuente = {
+  /** Ítems que el parser sacó del listado. */
+  found?: number;
+  /** Eventos que quedaron armados, después de abrir las fichas. */
+  scraped: number;
+  /** Cuántas fichas abrió la corrida. */
+  intentadas?: number;
+  error?: string;
+};
+
+export type MotivoDeCaida = "error" | "listadoVacio" | "fichasIlegibles";
+
+/**
+ * Por qué una fuente cuenta como caída, o null si vino bien.
+ *
+ * Los tres motivos son distintos y los tres hacen falta:
+ *
+ * - `error`: no respondió, o el upsert se cayó.
+ * - `listadoVacio`: el listado respondió pero el parser no sacó ni un ítem. Se
+ *   mira `found` y no `scraped` porque `scraped` baja a cero solo los días
+ *   tranquilos —no había nada nuevo que guardar— y `found` no.
+ * - `fichasIlegibles`: abrimos fichas y no pudimos parsear ninguna. Es el que
+ *   faltaba. tuentrada murió por acá: su listado seguía devolviendo 36 links,
+ *   así que `found` nunca fue cero y la alerta nunca se disparó, pero el
+ *   rediseño del sitio hacía que las 36 fichas devolvieran null.
+ *
+ * `fichasIlegibles` pide `intentadas > 0` a propósito: una corrida que no abrió
+ * ninguna ficha porque ya conocía todos los links también termina con
+ * `scraped: 0`, y eso es lo normal, no una falla.
+ */
+export function motivoDeCaida(r: ReporteDeFuente): MotivoDeCaida | null {
+  if (r.error) return "error";
+  if (r.found === 0) return "listadoVacio";
+  if ((r.intentadas ?? 0) > 0 && r.scraped === 0) return "fichasIlegibles";
+  return null;
+}

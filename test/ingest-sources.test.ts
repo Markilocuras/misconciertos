@@ -11,6 +11,7 @@ import {
   subrequestsPeorCaso,
   subrequestsPush,
   suscripcionesPushQueEntran,
+  motivoDeCaida,
 } from "@/lib/ingest-sources";
 
 describe("selectSources", () => {
@@ -178,5 +179,53 @@ describe("que se reintenta", () => {
     for (let i = 1; i < ESPERAS_REINTENTO_MS.length; i++) {
       expect(ESPERAS_REINTENTO_MS[i]).toBeGreaterThan(ESPERAS_REINTENTO_MS[i - 1]);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Dar una fuente por caída
+//
+// El caso que importa es `fichasIlegibles`: es el que no existía, y el que dejó
+// a tuentrada muerta y callada 76 días. El resto de los tests están para que
+// nadie lo arregle de la manera fácil —alertar siempre que `scraped` sea cero—,
+// que convertiría cada día tranquilo en un mail de falsa alarma.
+// ---------------------------------------------------------------------------
+describe("motivoDeCaida", () => {
+  it("avisa cuando la fuente cortó con error", () => {
+    expect(motivoDeCaida({ scraped: 0, error: "GET ... -> 503" })).toBe("error");
+  });
+
+  it("el error manda, aunque los contadores se vean bien", () => {
+    expect(motivoDeCaida({ found: 36, scraped: 12, error: "upsert falló" })).toBe("error");
+  });
+
+  it("avisa cuando el listado no devolvió un solo ítem", () => {
+    expect(motivoDeCaida({ found: 0, scraped: 0 })).toBe("listadoVacio");
+  });
+
+  it("avisa cuando abrió fichas y no pudo parsear ninguna", () => {
+    // tuentrada, tal como estuvo desde el rediseño: el listado seguía sano y
+    // las 36 fichas devolvían null.
+    expect(motivoDeCaida({ found: 36, scraped: 0, intentadas: 36 })).toBe("fichasIlegibles");
+  });
+
+  it("alcanza con una sola ficha ilegible si fue la única que abrió", () => {
+    expect(motivoDeCaida({ found: 20, scraped: 0, intentadas: 1 })).toBe("fichasIlegibles");
+  });
+
+  it("no avisa un día tranquilo: el listado trae links pero ya se conocían todos", () => {
+    // Éste es el caso que hay que NO confundir con el anterior. No abrió
+    // ninguna ficha, así que no hay evidencia de nada roto.
+    expect(motivoDeCaida({ found: 36, scraped: 0, intentadas: 0 })).toBeNull();
+  });
+
+  it("tampoco avisa si la fuente no informa cuántas fichas abrió", () => {
+    // daleplay y allevents sacan todo del listado y no abren fichas: nunca
+    // mandan `intentadas`, y un `scraped: 0` suyo no significa rotura.
+    expect(motivoDeCaida({ found: 35, scraped: 0 })).toBeNull();
+  });
+
+  it("no avisa cuando la fuente trajo eventos", () => {
+    expect(motivoDeCaida({ found: 36, scraped: 14, intentadas: 14 })).toBeNull();
   });
 });

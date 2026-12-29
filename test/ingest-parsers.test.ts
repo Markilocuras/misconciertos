@@ -595,6 +595,43 @@ describe("parseTuEntradaEventPage", () => {
 // "Hipodromo De Tucuman" y "A Confirmar" la trae igual, así que tomarla en
 // serio manda shows de Tucumán al microcentro porteño — justo la clase de pin
 // mal puesto que obligó a auditar VENUE_COORDS contra OSM.
+// El rediseño del 29/12/2026, que mató la fuente durante casi tres meses sin un
+// solo error en el log. Esta ficha es la prueba de regresión de ese formato: el
+// título se mudó a `<h1>`, `checkin=` quedó vacío y `text-blue-light` pasó a ser
+// la clase de un ícono, así que las tres maneras de sacar la fecha fallaron a la
+// vez. Lo que sí seguía estando, intacto, era el array `Sessions` del payload de
+// Next — y por eso ahora la fecha sale de ahí.
+describe("parseTuEntradaEventPage con el formato del rediseño", () => {
+  const ficha = parseTuEntradaEventPage(
+    fixture("tuentrada-evento-rediseno.html"),
+    "https://www.tuentrada.com/luciano-pereyra-tgr",
+  );
+
+  it("saca el evento aunque el título ya no esté en el h2 de siempre", () => {
+    expect(ficha).toMatchObject({
+      title: "Luciano Pereyra",
+      venue: "Teatro Gran Rex",
+      buy_url: "https://www.tuentrada.com/luciano-pereyra-tgr",
+    });
+  });
+
+  it("saca fecha y hora del array de funciones, no del checkin vacío", () => {
+    expect(ficha?.date).toMatch(ISO_DATE);
+    expect(ficha?.date).toBe("2027-04-02");
+    expect(ficha?.time).toBe("20:30");
+  });
+
+  it("sigue sacando la coordenada del embed de stay22", () => {
+    expect(ficha?.lat).toBeCloseTo(-34.6032, 3);
+    expect(ficha?.lng).toBeCloseTo(-58.3789, 3);
+  });
+
+  it("agarra la foto del show", () => {
+    expect(ficha?.image_url).toContain("bucket.tuentrada.com");
+    expect(ficha?.image_url).toContain("/bucket/event");
+  });
+});
+
 describe("parseTuEntradaEventPage y la coordenada genérica", () => {
   const conCoordenada = (lat: string, lng: string, venue: string) =>
     `<h2 class="text-2xl">PRUEBA</h2>

@@ -24,7 +24,7 @@ import {
   type SuscripcionPush,
 } from "@/lib/push.server";
 import { VAPID_PUBLIC_KEY, VAPID_SUBJECT } from "@/lib/site";
-import { selectSources, TOPES, type IngestSource } from "@/lib/ingest-sources";
+import { motivoDeCaida, selectSources, TOPES, type IngestSource } from "@/lib/ingest-sources";
 import { fetchConReintentos } from "@/lib/fetch-con-reintentos";
 import {
   parseAllEventsListing,
@@ -192,6 +192,16 @@ type SourceReport = {
   // Los venues concretos que hay que agregar a VENUE_COORDS. Es la lista de
   // trabajo: cada nombre acá es un evento que se está perdiendo.
   unknownVenues?: string[];
+  // Cuántas páginas de ficha abrió la corrida. Junto con `scraped` es lo que
+  // distingue "no había nada nuevo que abrir" —normal— de "abrí fichas y no
+  // pude parsear ni una", que es una fuente rota. Sin este número las dos
+  // situaciones se ven igual desde afuera: `scraped: 0`.
+  //
+  // Es el agujero por el que tuentrada se murió callada. Su listado seguía
+  // devolviendo 36 links, así que `found` nunca bajó a cero y la alerta nunca
+  // se disparó, pero el rediseño del sitio hacía que las 36 fichas parsearan
+  // null. Resultado: 76 días sin escribir una fila y sin un solo aviso.
+  intentadas?: number;
   error?: string;
   parsedSample?: ScrapedEvent[];
 };
@@ -717,6 +727,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
           skipped = 0,
           found?: number,
           fueraDeZona = 0,
+          intentadas?: number,
         ) {
           // Clasificamos los descartes antes de deduplicar, para poder decir
           // qué se cayó y por qué. Los venues desconocidos además van al log
@@ -792,6 +803,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
             ...(skipped ? { skipped } : {}),
             ...(fueraDeZona ? { fueraDeZona } : {}),
             ...(dudosos ? { dudosos } : {}),
+            ...(intentadas !== undefined ? { intentadas } : {}),
             ...(Object.values(discardedBy).some((n) => n > 0) ? { discardedBy } : {}),
             ...(unknownVenues.size > 0 ? { unknownVenues: [...unknownVenues].sort() } : {}),
           };
@@ -850,6 +862,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
                 skipped + fueraDeZona,
                 links.length,
                 fueraDeZona,
+                toFetch.length,
               );
             }
           } catch (err) {
@@ -1028,6 +1041,8 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
                 events.length,
                 skipped + (events.length - kept.length),
                 listItems.length,
+                0,
+                toFetch.length,
               );
             }
           } catch (err) {
@@ -1100,7 +1115,15 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
               };
             } else {
               const rows = events.map((ev) => toRow("livepass", `${ev.buy_url}#${ev.date}`, ev));
-              await upsert("livepass", rows, events.length, skipped, links.length, fueraDeZona);
+              await upsert(
+                "livepass",
+                rows,
+                events.length,
+                skipped,
+                links.length,
+                fueraDeZona,
+                toFetch.length,
+              );
             }
           } catch (err) {
             console.error("[ingest-concerts] livepass failed", err);
@@ -1162,7 +1185,9 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
             const events = await enTandas(
               toFetch,
               async (link) => {
-                const ev = parseTuEntradaEventPage(await fetchHtml(link), link);
+                // `today` y no el default del parser: la corrida razona en huso
+                // de Buenos Aires y el Worker corre en UTC.
+                const ev = parseTuEntradaEventPage(await fetchHtml(link), link, today);
                 if (!ev) return null;
                 if (esDeOtraProvincia(ev.locality)) {
                   fueraDeZona += 1;
@@ -1197,7 +1222,15 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
               for (const ev of events) {
                 if (ev.buy_url) buyUrlsElsewhere.add(ev.buy_url);
               }
-              await upsert("tuentrada", rows, events.length, skipped, links.length, fueraDeZona);
+              await upsert(
+                "tuentrada",
+                rows,
+                events.length,
+                skipped,
+                links.length,
+                fueraDeZona,
+                toFetch.length,
+              );
             }
           } catch (err) {
             console.error("[ingest-concerts] tuentrada failed", err);
@@ -1269,18 +1302,20 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
         // que el digest: que un problema mandando mails no voltee una corrida
         // que ya guardó los conciertos.
         //
-        // La señal es `found`, no `scraped`. Que una fuente no traiga nada nuevo
-        // es lo normal cualquier día tranquilo; que el parser no encuentre NADA
-        // en el listado, no: significa que la fuente cambió su HTML o dejó de
-        // responder lo que esperábamos.
+        // Qué cuenta como fuente caída vive en @/lib/ingest-sources, con los
+        // tres motivos y el porqué de cada uno.
         let alerta: { fuentes: string[]; sent: boolean; error?: string } | undefined;
         if (!debug) {
           const caidas: FuenteCaida[] = Object.entries(results)
-            .filter(([, r]) => r.found === 0 || r.error)
-            .map(([source, r]) => ({
+            .map(([source, r]) => ({ source, r, motivo: motivoDeCaida(r) }))
+            .filter((x) => x.motivo !== null)
+            .map(({ source, r, motivo }) => ({
               source,
               found: r.found ?? 0,
               ...(r.error ? { error: r.error } : {}),
+              ...(motivo === "fichasIlegibles"
+                ? { detalle: `abrió ${r.intentadas} ficha(s) y no pudo parsear ninguna` }
+                : {}),
             }));
 
           if (caidas.length > 0) {
