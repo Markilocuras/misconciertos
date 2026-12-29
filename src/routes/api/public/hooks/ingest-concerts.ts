@@ -26,6 +26,7 @@ import {
 import { VAPID_PUBLIC_KEY, VAPID_SUBJECT } from "@/lib/site";
 import { motivoDeCaida, selectSources, TOPES, type IngestSource } from "@/lib/ingest-sources";
 import { fetchConReintentos } from "@/lib/fetch-con-reintentos";
+import { ESPERAS_LISTADO_MS } from "@/lib/ingest-sources";
 import {
   parseAllEventsListing,
   isBuenosAiresRegion,
@@ -88,10 +89,33 @@ async function fetchHtml(url: string): Promise<string> {
   return res.text();
 }
 
+// El listado de una fuente se reintenta con esperas largas: es un solo fetch,
+// decide la suerte de toda la fuente, y contra un 429 las esperas cortas no
+// hacen más que golpear tres veces el mismo bloqueo. Ver ESPERAS_LISTADO_MS.
+async function fetchHtmlListado(url: string): Promise<string> {
+  const res = await fetchConReintentos(
+    url,
+    { headers: BROWSER_HEADERS },
+    {
+      esperas: ESPERAS_LISTADO_MS,
+    },
+  );
+  return res.text();
+}
+
 async function fetchJson(url: string): Promise<unknown> {
   const res = await fetchConReintentos(url, {
     headers: { ...BROWSER_HEADERS, accept: "application/json" },
   });
+  return res.json();
+}
+
+async function fetchJsonListado(url: string): Promise<unknown> {
+  const res = await fetchConReintentos(
+    url,
+    { headers: { ...BROWSER_HEADERS, accept: "application/json" } },
+    { esperas: ESPERAS_LISTADO_MS },
+  );
   return res.json();
 }
 
@@ -824,7 +848,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
         // --- allaccess.com.ar (fetch directo + JSON-LD por evento) -----------
         if (correr("allaccess")) {
           try {
-            const home = await fetchHtml(ALLACCESS_HOME);
+            const home = await fetchHtmlListado(ALLACCESS_HOME);
             const links = extractAllAccessEventLinks(home);
             const newLinks = links.filter((l) => !knownAllAccessUrls.has(l));
             const toFetch = newLinks.slice(0, TOPES.allaccessEventos);
@@ -899,7 +923,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
         // --- daleplay.la (fetch directo, cards HTML) --------------------------
         if (correr("daleplay")) {
           try {
-            const page = await fetchHtml(DALEPLAY_LIVE);
+            const page = await fetchHtmlListado(DALEPLAY_LIVE);
             const all = parseDalePlayLive(page);
             // Dale Play vende en todo el país y el mapa es de la provincia de
             // Buenos Aires. Antes esto se resolvía solo, y mal: los venues de
@@ -944,7 +968,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
         // --- ticketek.com.ar (API CMS JSON, solo Buenos Aires) ----------------
         if (correr("ticketek")) {
           try {
-            const listJson = await fetchJson(ticketekApiUrl("musica"));
+            const listJson = await fetchJsonListado(ticketekApiUrl("musica"));
             // El total de la lista, antes de quedarnos con Buenos Aires: es lo que
             // dice si la API sigue respondiendo lo que esperamos.
             const listItems = parseTicketekMusicList(listJson);
@@ -1082,7 +1106,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
             // El listado solo sirve links: el título viene truncado con puntos
             // suspensivos y no dice ni el lugar ni la provincia. Todo eso está en
             // el JSON-LD de la página de cada evento, así que hay que abrirlas.
-            const links = parseLivePassEventLinks(await fetchHtml(LIVEPASS_LISTING));
+            const links = parseLivePassEventLinks(await fetchHtmlListado(LIVEPASS_LISTING));
             const knownLivePassUrls = new Set(
               (existingRows ?? [])
                 .filter((r) => r.source === "livepass")
@@ -1158,7 +1182,7 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
         // que no se distinguen por el slug y se caen solas al parsear.
         if (correr("tuentrada")) {
           try {
-            const home = await fetchHtml(TUENTRADA_HOME);
+            const home = await fetchHtmlListado(TUENTRADA_HOME);
             const links = parseTuEntradaEventLinks(home);
             const conocidos = new Set(
               (existingRows ?? [])
@@ -1262,15 +1286,30 @@ export const Route = createFileRoute("/api/public/hooks/ingest-concerts")({
           try {
             // Los dos listados se solapan casi por completo, pero cada uno trae
             // algun evento que el otro no: se juntan y se deduplica por link.
+            //
+            // Cada uno va en su propio try. Antes compartían el del bloque, así
+            // que un 429 en el primero —que se solapa con el segundo en casi
+            // todo— tiraba la fuente entera y se perdían también los eventos
+            // del segundo, que estaba sano. Eso es exactamente lo que pasó el
+            // 27/12/2026. Sólo se da por caída si fallan los dos.
             const seen = new Set<string>();
             const events: ScrapedEvent[] = [];
+            const fallos: string[] = [];
             for (const { url: sourceUrl } of ALLEVENTS_SOURCES) {
-              const html = await fetchHtml(sourceUrl);
-              for (const ev of parseAllEventsListing(html)) {
-                if (!ev.buy_url || seen.has(ev.buy_url)) continue;
-                seen.add(ev.buy_url);
-                events.push(ev);
+              try {
+                const html = await fetchHtmlListado(sourceUrl);
+                for (const ev of parseAllEventsListing(html)) {
+                  if (!ev.buy_url || seen.has(ev.buy_url)) continue;
+                  seen.add(ev.buy_url);
+                  events.push(ev);
+                }
+              } catch (err) {
+                fallos.push(describeError(err));
+                console.error(`[ingest-concerts] allevents listado ${sourceUrl} failed`, err);
               }
+            }
+            if (fallos.length === ALLEVENTS_SOURCES.length) {
+              throw new Error(fallos.join(" | "));
             }
 
             const fresh = events.filter((ev) => {

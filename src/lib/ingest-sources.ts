@@ -102,6 +102,59 @@ export const INTENTOS_POR_FETCH = 3;
 export const ESPERAS_REINTENTO_MS = [300, 900] as const;
 
 /**
+ * Lo que se espera cuando el que falla es el listado de una fuente.
+ *
+ * Las esperas cortas de arriba están pensadas para un 502 de un segundo, y
+ * sirven para eso. Contra un 429 no sirven para nada: un rate limit no se
+ * levanta en 1,2s, así que los tres intentos se comen el mismo 429 y encima lo
+ * golpean tres veces en un segundo, que es la forma de que te extiendan el
+ * bloqueo. Pasó con allevents el 27/12/2026: `GET .../concerts -> 429`.
+ *
+ * Son más largas y van sólo acá, en el listado, por dos razones. Una, es el
+ * fetch que decide la suerte de toda la fuente: lo que sigue sale de él. Dos,
+ * es UNO por fuente, así que ocho segundos en el peor caso entran de sobra en
+ * los 60s a los que corta el `net.http_post` del cron. Las fichas, que son
+ * decenas y que individualmente no importan, se quedan con las cortas: ahí
+ * ocho segundos por página sí harían timeout la corrida entera.
+ */
+export const ESPERAS_LISTADO_MS = [2_000, 6_000] as const;
+
+/**
+ * Techo de lo que se respeta de un `Retry-After`.
+ *
+ * Si la fuente dice cuánto esperar, le creemos: es mejor dato que cualquier
+ * backoff que inventemos. Pero no sin tope — un `Retry-After: 3600` nos
+ * dejaría colgados hasta que el cron corte y la corrida quede registrada como
+ * timeout. Más que esto, mejor perder la corrida y avisar.
+ */
+export const TOPE_RETRY_AFTER_MS = 10_000;
+
+/**
+ * Cuánto pide esperar un `Retry-After`, o null si no sirve.
+ *
+ * Acepta las dos formas del header: segundos ("120") y fecha HTTP. Descarta lo
+ * que no parsea, lo que ya pasó y lo que supera el techo.
+ */
+export function esperaDeRetryAfter(
+  valor: string | null | undefined,
+  ahora = Date.now(),
+): number | null {
+  if (!valor) return null;
+  const crudo = valor.trim();
+  if (!crudo) return null;
+
+  const segundos = Number(crudo);
+  const ms = Number.isFinite(segundos)
+    ? segundos * 1000
+    : Number.isNaN(Date.parse(crudo))
+      ? NaN
+      : Date.parse(crudo) - ahora;
+
+  if (!Number.isFinite(ms) || ms <= 0 || ms > TOPE_RETRY_AFTER_MS) return null;
+  return ms;
+}
+
+/**
  * Si vale la pena volver a pedir lo mismo.
  *
  * Sólo se reintenta lo que puede cambiar solo: 5xx, el 429 de rate limit y el

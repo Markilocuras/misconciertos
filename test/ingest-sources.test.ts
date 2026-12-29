@@ -12,6 +12,9 @@ import {
   subrequestsPush,
   suscripcionesPushQueEntran,
   motivoDeCaida,
+  ESPERAS_LISTADO_MS,
+  TOPE_RETRY_AFTER_MS,
+  esperaDeRetryAfter,
 } from "@/lib/ingest-sources";
 
 describe("selectSources", () => {
@@ -250,5 +253,59 @@ describe("motivoDeCaida", () => {
     expect(
       motivoDeCaida({ found: 20, scraped: 3, intentadas: 8, descartadasAdrede: 5 }),
     ).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Esperas del listado y Retry-After
+//
+// El 27/12/2026 allevents contestó `GET .../concerts -> 429` y la fuente se
+// cayó igual, con reintentos y todo: las esperas de 300 y 900 ms no levantan un
+// rate limit, sólo lo golpean tres veces en un segundo.
+// ---------------------------------------------------------------------------
+describe("ESPERAS_LISTADO_MS", () => {
+  it("tiene una espera menos que los intentos, igual que la tabla corta", () => {
+    expect(ESPERAS_LISTADO_MS).toHaveLength(INTENTOS_POR_FETCH - 1);
+  });
+
+  it("espera de verdad: contra un rate limit, mucho más que la tabla corta", () => {
+    const listado = ESPERAS_LISTADO_MS.reduce((a, b) => a + b, 0);
+    const corta = ESPERAS_REINTENTO_MS.reduce((a, b) => a + b, 0);
+    expect(listado).toBeGreaterThan(corta * 5);
+  });
+
+  it("el peor caso de un listado entra holgado en los 60s del cron", () => {
+    expect(ESPERAS_LISTADO_MS.reduce((a, b) => a + b, 0)).toBeLessThan(30_000);
+  });
+});
+
+describe("esperaDeRetryAfter", () => {
+  const AHORA = Date.parse("2026-12-27T03:00:00Z");
+
+  it("entiende los segundos", () => {
+    expect(esperaDeRetryAfter("5", AHORA)).toBe(5_000);
+  });
+
+  it("entiende la fecha HTTP", () => {
+    expect(esperaDeRetryAfter("Sun, 27 Dec 2026 03:00:06 GMT", AHORA)).toBe(6_000);
+  });
+
+  it("descarta lo que supera el techo, para no colgarse hasta que corte el cron", () => {
+    expect(esperaDeRetryAfter("3600", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter(String(TOPE_RETRY_AFTER_MS / 1000 + 1), AHORA)).toBeNull();
+  });
+
+  it("acepta justo el techo", () => {
+    expect(esperaDeRetryAfter(String(TOPE_RETRY_AFTER_MS / 1000), AHORA)).toBe(TOPE_RETRY_AFTER_MS);
+  });
+
+  it("descarta lo que ya pasó, lo vacío y lo que no parsea", () => {
+    expect(esperaDeRetryAfter("Sun, 27 Dec 2026 02:59:00 GMT", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter("0", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter("", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter("   ", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter("pronto", AHORA)).toBeNull();
+    expect(esperaDeRetryAfter(null, AHORA)).toBeNull();
+    expect(esperaDeRetryAfter(undefined, AHORA)).toBeNull();
   });
 });
